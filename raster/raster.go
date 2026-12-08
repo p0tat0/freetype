@@ -16,6 +16,7 @@
 package raster // import "github.com/golang/freetype/raster"
 
 import (
+	"math/bits"
 	"strconv"
 
 	"golang.org/x/image/math/fixed"
@@ -52,6 +53,14 @@ type Rasterizer struct {
 	cell []cell
 	// Linked list of cells, one per row.
 	cellIndex []int
+	// cellAt is the index in cell of the cell at each place of each row, or
+	// -1: a row has stride places, one per value of a cell's xi, which runs
+	// from -1 to width. taken has a bit per place that has a cell, in
+	// rowWords words per row. Both are kept in step with the linked lists,
+	// so that a cell is found without walking its row's list.
+	cellAt           []int32
+	taken            []uint64
+	stride, rowWords int
 	// Buffers.
 	cellBuf      [256]cell
 	cellIndexBuf [64]int
@@ -70,14 +79,27 @@ func (r *Rasterizer) findCell() int {
 	} else if xi > r.width {
 		xi = r.width
 	}
+	place, row := xi+1, r.yi*r.stride
+	if at := r.cellAt[row+place]; at != -1 {
+		return int(at)
+	}
+	// The new cell goes into the row's list after the cell at the nearest
+	// taken place to the left, or first if there is none.
+	taken := r.taken[r.yi*r.rowWords : (r.yi+1)*r.rowWords]
 	i, prev := r.cellIndex[r.yi], -1
-	for i != -1 && r.cell[i].xi <= xi {
-		if r.cell[i].xi == xi {
-			return i
-		}
-		i, prev = r.cell[i].next, i
+	w := place / 64
+	left := taken[w] & (1<<uint(place%64) - 1)
+	for left == 0 && w > 0 {
+		w--
+		left = taken[w]
+	}
+	if left != 0 {
+		prev = int(r.cellAt[row+64*w+bits.Len64(left)-1])
+		i = r.cell[prev].next
 	}
 	c := len(r.cell)
+	r.cellAt[row+place] = int32(c)
+	taken[place/64] |= 1 << uint(place%64)
 	if c == cap(r.cell) {
 		buf := make([]cell, c, 4*c)
 		copy(buf, r.cell)
@@ -557,10 +579,18 @@ func (r *Rasterizer) Clear() {
 	r.yi = 0
 	r.area = 0
 	r.cover = 0
-	r.cell = r.cell[:0]
-	for i := 0; i < len(r.cellIndex); i++ {
-		r.cellIndex[i] = -1
+	// Only the places that have a cell need clearing.
+	for yi, c := range r.cellIndex {
+		if c == -1 {
+			continue
+		}
+		for ; c != -1; c = r.cell[c].next {
+			r.cellAt[yi*r.stride+r.cell[c].xi+1] = -1
+		}
+		clear(r.taken[yi*r.rowWords : (yi+1)*r.rowWords])
+		r.cellIndex[yi] = -1
 	}
+	r.cell = r.cell[:0]
 }
 
 // SetBounds sets the maximum width and height of the rasterized image and
@@ -581,6 +611,9 @@ func (r *Rasterizer) SetBounds(width, height int) {
 			ss2, ss3 = 2*ss2, 2*ss3
 		}
 	}
+	// The places are cleared as they are laid out now, before the layout
+	// changes: cellAt is then all -1 and taken all zero, whatever the stride.
+	r.Clear()
 	r.width = width
 	r.splitScale2 = ss2
 	r.splitScale3 = ss3
@@ -590,7 +623,21 @@ func (r *Rasterizer) SetBounds(width, height int) {
 	} else {
 		r.cellIndex = r.cellIndexBuf[:height]
 	}
-	r.Clear()
+	for i := range r.cellIndex {
+		r.cellIndex[i] = -1
+	}
+	r.stride = width + 2
+	r.rowWords = (r.stride + 63) / 64
+	// The tables only grow: a smaller picture uses the start of them.
+	if n := r.stride * height; n > len(r.cellAt) {
+		r.cellAt = make([]int32, n)
+		for i := range r.cellAt {
+			r.cellAt[i] = -1
+		}
+	}
+	if n := r.rowWords * height; n > len(r.taken) {
+		r.taken = make([]uint64, n)
+	}
 }
 
 // NewRasterizer creates a new Rasterizer with the given bounds.
